@@ -11,7 +11,7 @@ import rclpy
 from geometry_msgs.msg import Point, PoseStamped
 from nav_msgs.msg import Path
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
-from action_msgs.msg import GoalStatus
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from sensor_msgs.msg import LaserScan
 from rclpy.qos import qos_profile_sensor_data
 from std_srvs.srv import Trigger
@@ -48,6 +48,8 @@ class FrontierDetector(Node):
         self._navigation_pending = False
         self._generation = 0
         self._planning = False
+        self._nav2_busy = False
+        self._preview_interrupted = False
         self._candidates = []
         self._candidate_index = 0
         self._evaluated = []
@@ -59,6 +61,12 @@ class FrontierDetector(Node):
         self._tf_listener = TransformListener(self._tf_buffer, self)
         self._plan_client = ActionClient(self, ComputePathToPose, "/compute_path_to_pose")
         self._nav_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
+        # Observe all navigation clients, including RViz and Core. Match the
+        # action status publisher QoS so late joiners receive the latest state.
+        status_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(GoalStatusArray, "/navigate_to_pose/_action/status",
+                                 self.on_navigation_status, status_qos)
         self.create_subscription(LaserScan, "/scan", lambda msg: self.on_scan("upper"), qos_profile_sensor_data)
         self.create_subscription(LaserScan, "/scan_lower", lambda msg: self.on_scan("lower"), qos_profile_sensor_data)
         self.create_service(Trigger, "/jarvis/exploration/start", self.start_exploration)
@@ -94,6 +102,35 @@ class FrontierDetector(Node):
                   "consecutive_failures": self._failure_count, **extra}
         self._diagnostics.publish(String(data=json.dumps(record, allow_nan=False)))
 
+    def on_navigation_status(self, message):
+        """Give the navigator priority over planning-only frontier requests."""
+        active = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+                  GoalStatus.STATUS_CANCELING)
+        busy = any(goal.status in active for goal in message.status_list)
+        if busy and self._planning:
+            # Latch interruption even if navigation ends before the outstanding
+            # preview returns. Do not cancel the shared planner action server:
+            # a navigation replan may already be queued there. Drain only our
+            # one outstanding request and discard its result.
+            self._preview_interrupted = True
+        if busy != self._nav2_busy:
+            self._nav2_busy = busy
+            if busy:
+                self.get_logger().info("Frontier planning paused: Nav2 navigation active")
+            else:
+                self.get_logger().info("Frontier planning eligible: Nav2 navigation inactive")
+
+    def discard_interrupted_preview(self):
+        """Called only after any outstanding preview request has settled."""
+        self._planning = False
+        self._preview_interrupted = False
+        self._candidates = []
+        self._candidate_index = 0
+        self._evaluated = []
+        self._best = None
+        self._next_batch = time.monotonic() + 2.0
+        self.get_logger().info("Interrupted frontier preview discarded; will retry on a fresh map")
+
     def on_map(self, message):
         self._latest_map = message
         self._map_received_at = time.monotonic()
@@ -118,7 +155,7 @@ class FrontierDetector(Node):
             response.success = False
             response.message = "Already exploring"
             return response
-        if self._navigation_pending or self._navigation_handle is not None:
+        if self._nav2_busy or self._navigation_pending or self._navigation_handle is not None:
             response.success = False
             response.message = "Navigation still settling; retry shortly"
             return response
@@ -262,7 +299,7 @@ class FrontierDetector(Node):
             self._next_batch = 0.0
 
     def send_navigation(self):
-        if self._mode != "exploring" or self._best is None:
+        if self._mode != "exploring" or self._best is None or self._nav2_busy:
             return
         healthy, reason = self.healthy()
         if not healthy:
@@ -527,7 +564,8 @@ class FrontierDetector(Node):
 
     def start_planning_preview(self, message, clusters):
         now = time.monotonic()
-        if self._planning or self._navigation_pending or self._navigation_handle is not None or now < self._next_batch:
+        if (self._nav2_busy or self._planning or self._navigation_pending
+                or self._navigation_handle is not None or now < self._next_batch):
             return
         self._next_batch = now + float(self.get_parameter("planning_interval_seconds").value)
         # Empty frontiers invalidate any previously rendered selection.
@@ -570,12 +608,16 @@ class FrontierDetector(Node):
         self._best = None
         self._evaluated = []
         self._planning = True
+        self._preview_interrupted = False
         self._batch_started = now
         self.get_logger().info(f"Checking {len(self._candidates)} frontier paths with Nav2 (planning-only action)")
         self.plan_next()
 
     def plan_next(self):
         if not self._planning:
+            return
+        if self._nav2_busy or self._preview_interrupted:
+            self.discard_interrupted_preview()
             return
         if self._candidate_index >= len(self._candidates):
             self.finish_batch()
@@ -618,6 +660,8 @@ class FrontierDetector(Node):
 
     def on_plan_result(self, future):
         try:
+            if self._nav2_busy or self._preview_interrupted:
+                return
             response = future.result()
             result = response.result
             path = result.path
@@ -651,6 +695,9 @@ class FrontierDetector(Node):
         self._selected_path.publish(blank)
 
     def finish_batch(self):
+        if self._nav2_busy or self._preview_interrupted:
+            self.discard_interrupted_preview()
+            return
         self._planning = False
         if self._best is None:
             self.get_logger().info("Preview: no valid Nav2 path among tested frontiers")
